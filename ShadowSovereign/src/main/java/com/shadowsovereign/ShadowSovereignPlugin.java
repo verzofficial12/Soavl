@@ -47,7 +47,7 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
 
     // ===== Settings you can change =====
     private static final double RADIUS = 15.0;               // how far the hands reach, in blocks
-    private static final int MAX_HANDS = 8;                  // max hands drawn on enemies (keeps lag low)
+    private static final int MAX_HANDS = 8;                  // max hands + chains drawn on enemies (keeps lag low)
     private static final int MIN_HANDS = 6;                  // extra decorative hands if fewer enemies than this
     private static final double PULL_STOP = 3.0;             // enemies are pulled to this distance from you
     private static final double GRAB_DAMAGE = 4.0;           // damage when grabbed (4 = 2 hearts, 0 = none)
@@ -64,6 +64,10 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
             new Particle.DustOptions(Color.fromRGB(150, 40, 255), 1.6f);
     private static final Particle.DustOptions SHADOW_DUST =
             new Particle.DustOptions(Color.fromRGB(20, 0, 35), 2.2f);
+    private static final Particle.DustOptions CHAIN_LIGHT =
+            new Particle.DustOptions(Color.fromRGB(165, 165, 180), 1.1f);
+    private static final Particle.DustOptions CHAIN_DARK =
+            new Particle.DustOptions(Color.fromRGB(55, 55, 68), 1.1f);
 
     private static class Grabbed {
         final LivingEntity entity;
@@ -182,7 +186,7 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
         return false;
     }
 
-    // ---------- Ability 1: shadow hands ----------
+    // ---------- Ability 1: shadow hands + chains ----------
     private void ability1(Player player) {
         if (onCooldown(player, cooldown1)) return;
         cooldown1.put(player.getUniqueId(), System.currentTimeMillis() + ABILITY1_COOLDOWN_SECONDS * 1000L);
@@ -221,6 +225,7 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
 
         world.playSound(center, Sound.ENTITY_WARDEN_EMERGE, 2f, 0.6f);
         world.playSound(center, Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.8f);
+        world.playSound(center, Sound.BLOCK_CHAIN_PLACE, 2f, 0.6f);
 
         new BukkitRunnable() {
             int tick = 0;
@@ -231,7 +236,10 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
                 if (tick >= total) {
                     for (Grabbed g : grabbed) {
                         if (g.entity.isValid()) {
-                            world.spawnParticle(Particle.LARGE_SMOKE, g.entity.getLocation().add(0, 1, 0), 15, 0.4, 0.8, 0.4, 0.02);
+                            Location l = g.entity.getLocation().add(0, 1, 0);
+                            world.spawnParticle(Particle.LARGE_SMOKE, l, 15, 0.4, 0.8, 0.4, 0.02);
+                            world.spawnParticle(Particle.CRIT, l, 20, 0.4, 0.8, 0.4, 0.3);
+                            world.playSound(l, Sound.BLOCK_CHAIN_BREAK, 1.5f, 0.7f);
                         }
                         restore(g);
                     }
@@ -263,11 +271,16 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
                     }
                 }
                 if (draw) {
+                    Location fromPt = player.getLocation().add(0, 1.0, 0);
+                    double tetherFrac = tick >= RISE_TICKS
+                            ? Math.min(1.0, (tick - RISE_TICKS + 1) / 4.0) * scale
+                            : 0.0;
                     int drawn = 0;
                     for (Grabbed g : grabbed) {
                         if (drawn >= MAX_HANDS) break;
                         if (!g.entity.isValid() || g.entity.isDead()) continue;
                         drawHand(world, g.entity.getLocation(), scale);
+                        drawChains(world, g.entity, fromPt, scale, tetherFrac);
                         drawn++;
                     }
                     for (Location d : decoHands) {
@@ -281,14 +294,20 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
                     for (Grabbed g : grabbed) {
                         LivingEntity t = g.entity;
                         if (!t.isValid() || t.isDead()) continue;
-                        world.spawnParticle(Particle.LARGE_SMOKE, t.getLocation().add(0, 1, 0), 25, 0.5, 0.8, 0.5, 0.03);
-                        world.playSound(t.getLocation(), Sound.ENTITY_WITHER_BREAK_BLOCK, 0.8f, 0.6f);
+                        Location tl = t.getLocation().add(0, 1, 0);
+                        world.spawnParticle(Particle.LARGE_SMOKE, tl, 25, 0.5, 0.8, 0.5, 0.03);
+                        world.spawnParticle(Particle.CRIT, tl, 30, 0.5, 0.8, 0.5, 0.4);
+                        world.playSound(tl, Sound.ENTITY_WITHER_BREAK_BLOCK, 0.8f, 0.6f);
+                        world.playSound(tl, Sound.BLOCK_CHAIN_PLACE, 1.5f, 0.8f);
                         if (GRAB_DAMAGE > 0) t.damage(GRAB_DAMAGE, player);
                     }
                 }
 
                 // ----- Pull toward the center -----
                 if (tick >= RISE_TICKS && tick < pullEnd) {
+                    if (tick % 6 == 0) {
+                        world.playSound(center, Sound.BLOCK_CHAIN_HIT, 1.2f, 0.7f);
+                    }
                     for (Grabbed g : grabbed) {
                         LivingEntity t = g.entity;
                         if (!t.isValid() || t.isDead()) continue;
@@ -373,6 +392,62 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
             }
         }
         world.spawnParticle(Particle.LARGE_SMOKE, base.clone().add(0, height * 0.5, 0), 1, 0.8, 0.8, 0.8, 0.01);
+    }
+
+    /**
+     * Draws chains on a grabbed enemy: two chains spiral up its body from the ground,
+     * and a tether chain runs from the caster to the enemy.
+     *
+     * @param scale      0..1, how far the wrapping chains have climbed (also shrinks when retracting)
+     * @param tetherFrac 0..1, how much of the caster-to-enemy chain is shown
+     */
+    private void drawChains(World world, LivingEntity t, Location from, double scale, double tetherFrac) {
+        if (scale <= 0) return;
+        Location base = t.getLocation();
+        double bodyH = Math.max(1.0, t.getHeight());
+        double radius = t.getWidth() / 2.0 + 0.3;
+
+        // Two chains spiraling up the body
+        int pts = 16;
+        for (int h = 0; h < 2; h++) {
+            for (int i = 0; i <= pts; i++) {
+                double prog = i / (double) pts;
+                if (prog > scale) break;
+                double a = prog * Math.PI * 4 + h * Math.PI;
+                Location p = base.clone().add(Math.cos(a) * radius, prog * bodyH, Math.sin(a) * radius);
+                world.spawnParticle(Particle.DUST, p, 1, 0.02, 0.02, 0.02, 0,
+                        (i % 2 == 0) ? CHAIN_LIGHT : CHAIN_DARK);
+            }
+        }
+
+        // Chain from the caster to the enemy
+        if (tetherFrac > 0) {
+            Location to = base.clone().add(0, bodyH * 0.5, 0);
+            Vector dir = to.toVector().subtract(from.toVector());
+            double len = dir.length();
+            if (len > 0.5) {
+                dir.normalize();
+                Vector perp = dir.clone().crossProduct(new Vector(0, 1, 0));
+                if (perp.lengthSquared() < 0.001) {
+                    perp = new Vector(1, 0, 0);
+                } else {
+                    perp.normalize();
+                }
+                double shown = len * tetherFrac;
+                int i = 0;
+                for (double d = 0.4; d <= shown; d += 0.5, i++) {
+                    double off = (i % 2 == 0) ? 0.1 : -0.1;
+                    Location p = from.clone()
+                            .add(dir.clone().multiply(d))
+                            .add(perp.clone().multiply(off));
+                    world.spawnParticle(Particle.DUST, p, 1, 0, 0, 0, 0,
+                            (i % 2 == 0) ? CHAIN_LIGHT : CHAIN_DARK);
+                    if (i % 4 == 0) {
+                        world.spawnParticle(Particle.CRIT, p, 1, 0, 0, 0, 0);
+                    }
+                }
+            }
+        }
     }
 
     private void restore(Grabbed g) {
