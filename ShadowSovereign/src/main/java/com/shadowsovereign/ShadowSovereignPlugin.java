@@ -5,6 +5,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -33,6 +34,7 @@ import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.util.Vector;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -44,13 +46,14 @@ import java.util.concurrent.ThreadLocalRandom;
 public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor, Listener {
 
     // ===== Settings you can change =====
-    private static final double RADIUS = 15.0;               // blast radius in blocks
-    private static final int LIGHTNING_STRIKES = 12;         // lightning bolts during the float
-    private static final double MAX_DAMAGE = 20.0;           // damage at the center (20 = 10 hearts)
-    private static final double MIN_DAMAGE = 6.0;            // damage at the edge
-    private static final boolean BREAK_BLOCKS = false;       // true = explosion destroys blocks
-    private static final double FLOAT_HEIGHT = 2.5;          // how high you float (keep 3 or less to avoid fall damage)
-    private static final int FLOAT_TICKS = 50;               // float time (20 ticks = 1s). Keep under 70.
+    private static final double RADIUS = 15.0;               // how far the hands reach, in blocks
+    private static final int MAX_HANDS = 8;                  // max hands drawn on enemies (keeps lag low)
+    private static final int MIN_HANDS = 6;                  // extra decorative hands if fewer enemies than this
+    private static final double PULL_STOP = 3.0;             // enemies are pulled to this distance from you
+    private static final double GRAB_DAMAGE = 4.0;           // damage when grabbed (4 = 2 hearts, 0 = none)
+    private static final int IMMOBILIZE_SECONDS = 4;         // how long enemies are held after the pull
+    private static final int RISE_TICKS = 10;                // hands rising time (20 ticks = 1 second)
+    private static final int PULL_TICKS = 20;                // pulling time
     private static final int ABILITY1_COOLDOWN_SECONDS = 30;
     private static final int ABILITY2_DURATION_SECONDS = 20;
     private static final int ABILITY2_COOLDOWN_SECONDS = 60;
@@ -59,11 +62,25 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
     private static final MiniMessage MM = MiniMessage.miniMessage();
     private static final Particle.DustOptions PURPLE_DUST =
             new Particle.DustOptions(Color.fromRGB(150, 40, 255), 1.6f);
+    private static final Particle.DustOptions SHADOW_DUST =
+            new Particle.DustOptions(Color.fromRGB(20, 0, 35), 2.2f);
+
+    private static class Grabbed {
+        final LivingEntity entity;
+        final boolean hadAI;
+        Location hold;
+
+        Grabbed(LivingEntity entity) {
+            this.entity = entity;
+            this.hadAI = entity.hasAI();
+        }
+    }
 
     private NamespacedKey itemKey;
     private final Map<UUID, Long> cooldown1 = new HashMap<>();
     private final Map<UUID, Long> cooldown2 = new HashMap<>();
     private final Set<UUID> ability2Active = new HashSet<>();
+    private final List<Grabbed> activeGrabs = new ArrayList<>();
 
     @Override
     public void onEnable() {
@@ -82,6 +99,11 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
             if (p != null) revealToAll(p);
         }
         ability2Active.clear();
+
+        for (Grabbed g : new ArrayList<>(activeGrabs)) {
+            restore(g);
+        }
+        activeGrabs.clear();
     }
 
     // ---------- Item ----------
@@ -97,7 +119,7 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
                 MM.deserialize("<!italic><gray>His enemies never saw the blade fall,"),
                 MM.deserialize("<!italic><gray>only the shadow that came before it."),
                 Component.empty(),
-                MM.deserialize("<!italic><dark_purple>/ability1 <dark_gray>- <gray>Storm of the Fallen King"),
+                MM.deserialize("<!italic><dark_purple>/ability1 <dark_gray>- <gray>Grasp of the Shadow King"),
                 MM.deserialize("<!italic><dark_purple>/ability2 <dark_gray>- <gray>Cloak of Shadows")
         ));
         meta.getPersistentDataContainer().set(itemKey, PersistentDataType.BYTE, (byte) 1);
@@ -160,152 +182,204 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
         return false;
     }
 
-    // ---------- Ability 1: float + lightning storm + explosion ----------
+    // ---------- Ability 1: shadow hands ----------
     private void ability1(Player player) {
         if (onCooldown(player, cooldown1)) return;
         cooldown1.put(player.getUniqueId(), System.currentTimeMillis() + ABILITY1_COOLDOWN_SECONDS * 1000L);
 
-        final Location ground = player.getLocation().clone();
-        final World world = ground.getWorld();
-        final double hoverY = ground.getY() + FLOAT_HEIGHT;
+        final Location center = player.getLocation().clone();
+        final World world = center.getWorld();
+        final int pullEnd = RISE_TICKS + PULL_TICKS;
+        final int total = pullEnd + IMMOBILIZE_SECONDS * 20;
 
-        world.playSound(ground, Sound.BLOCK_BEACON_ACTIVATE, 2f, 0.5f);
-        world.playSound(ground, Sound.ENTITY_WITHER_SPAWN, 0.8f, 1.6f);
+        // Find enemies in range
+        final List<Grabbed> grabbed = new ArrayList<>();
+        for (Entity e : world.getNearbyEntities(center, RADIUS, RADIUS, RADIUS)) {
+            if (!(e instanceof LivingEntity target)) continue;
+            if (e.equals(player) || e instanceof ArmorStand || target.isDead()) continue;
+            if (target instanceof Player other && other.getGameMode() == GameMode.SPECTATOR) continue;
+            if (e.getLocation().distance(center) > RADIUS) continue;
+            grabbed.add(new Grabbed(target));
+        }
+        grabbed.sort(Comparator.comparingDouble(g -> g.entity.getLocation().distanceSquared(center)));
+
+        // Extra decorative hands so the ability looks good even with few enemies
+        final List<Location> decoHands = new ArrayList<>();
+        int decoCount = Math.max(0, MIN_HANDS - grabbed.size());
+        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        for (int i = 0; i < decoCount; i++) {
+            double angle = rnd.nextDouble() * Math.PI * 2;
+            double dist = 5 + rnd.nextDouble() * (RADIUS - 5);
+            decoHands.add(center.clone().add(Math.cos(angle) * dist, 0, Math.sin(angle) * dist));
+        }
+
+        // Immobilize everyone right away
+        for (Grabbed g : grabbed) {
+            g.entity.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, total + 10, 254, false, true));
+        }
+        activeGrabs.addAll(grabbed);
+
+        world.playSound(center, Sound.ENTITY_WARDEN_EMERGE, 2f, 0.6f);
+        world.playSound(center, Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.8f);
 
         new BukkitRunnable() {
             int tick = 0;
-            int strikes = 0;
 
             @Override
             public void run() {
-                if (!player.isOnline() || player.isDead()) {
+                // ----- End: release everyone -----
+                if (tick >= total) {
+                    for (Grabbed g : grabbed) {
+                        if (g.entity.isValid()) {
+                            world.spawnParticle(Particle.LARGE_SMOKE, g.entity.getLocation().add(0, 1, 0), 15, 0.4, 0.8, 0.4, 0.02);
+                        }
+                        restore(g);
+                    }
+                    activeGrabs.removeAll(grabbed);
+                    world.playSound(center, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 0.5f);
                     cancel();
                     return;
                 }
 
-                Location pl = player.getLocation();
+                double scale = handScale(tick, total);
+                boolean draw = tick % 2 == 0;
 
-                // Float: rise to the hover height, then hold there
-                double dy = hoverY - pl.getY();
-                Vector vel = player.getVelocity();
-                vel.setY(Math.max(-0.1, Math.min(0.4, dy * 0.3)));
-                player.setVelocity(vel);
-                player.setFallDistance(0f);
-
-                // Spiraling purple energy around the player
-                double t = tick * 0.45;
-                for (int i = 0; i < 3; i++) {
-                    double a = t + i * (2 * Math.PI / 3);
-                    double h = ((tick * 0.08) + i * 0.6) % 2.2;
-                    Location p = pl.clone().add(Math.cos(a) * 1.3, h, Math.sin(a) * 1.3);
-                    world.spawnParticle(Particle.DUST, p, 4, 0.05, 0.05, 0.05, 0, PURPLE_DUST);
-                    world.spawnParticle(Particle.SOUL_FIRE_FLAME, p, 1, 0, 0, 0, 0.01);
+                // ----- Visuals -----
+                if (draw) {
+                    // Dark circle under the caster
+                    double pulse = 3.0 + 0.3 * Math.sin(tick * 0.3);
+                    for (int i = 0; i < 32; i++) {
+                        double a = 2 * Math.PI * i / 32;
+                        Location p = center.clone().add(Math.cos(a) * pulse, 0.1, Math.sin(a) * pulse);
+                        world.spawnParticle(Particle.DUST, p, 1, 0, 0, 0, 0, SHADOW_DUST);
+                        if (i % 4 == 0) world.spawnParticle(Particle.SOUL, p, 1, 0, 0.1, 0, 0.01);
+                    }
                 }
-                world.spawnParticle(Particle.REVERSE_PORTAL, pl.clone().add(0, 1, 0), 12, 0.4, 0.8, 0.4, 0.1);
-                if (tick % 4 == 0) {
-                    world.spawnParticle(Particle.ELECTRIC_SPARK, pl.clone().add(0, 1, 0), 15, 0.8, 1, 0.8, 0.2);
-                }
-
-                // Ring on the ground showing the blast range
-                if (tick % 5 == 0) {
+                if (tick % 5 == 0 && tick < pullEnd) {
                     for (int i = 0; i < 48; i++) {
                         double a = 2 * Math.PI * i / 48;
-                        Location rp = ground.clone().add(Math.cos(a) * RADIUS, 0.15, Math.sin(a) * RADIUS);
+                        Location rp = center.clone().add(Math.cos(a) * RADIUS, 0.15, Math.sin(a) * RADIUS);
                         world.spawnParticle(Particle.DUST, rp, 1, 0, 0, 0, 0, PURPLE_DUST);
                     }
                 }
-
-                // Lightning strikes around you
-                if (tick >= 8 && (tick - 8) % 3 == 0 && strikes < LIGHTNING_STRIKES) {
-                    ThreadLocalRandom rnd = ThreadLocalRandom.current();
-                    double angle = rnd.nextDouble() * Math.PI * 2;
-                    double dist = rnd.nextDouble() * RADIUS;
-                    Location spot = ground.clone().add(Math.cos(angle) * dist, 0, Math.sin(angle) * dist);
-                    world.strikeLightningEffect(spot);
-                    world.spawnParticle(Particle.ELECTRIC_SPARK, spot, 40, 0.5, 1, 0.5, 0.3);
-                    strikes++;
+                if (draw) {
+                    int drawn = 0;
+                    for (Grabbed g : grabbed) {
+                        if (drawn >= MAX_HANDS) break;
+                        if (!g.entity.isValid() || g.entity.isDead()) continue;
+                        drawHand(world, g.entity.getLocation(), scale);
+                        drawn++;
+                    }
+                    for (Location d : decoHands) {
+                        drawHand(world, d, scale);
+                    }
                 }
 
-                if (tick >= FLOAT_TICKS) {
-                    cancel();
-                    player.setFallDistance(0f);
-                    detonate(player, ground);
-                    return;
+                // ----- Grab moment -----
+                if (tick == RISE_TICKS) {
+                    world.playSound(center, Sound.ENTITY_WARDEN_ATTACK_IMPACT, 2f, 0.7f);
+                    for (Grabbed g : grabbed) {
+                        LivingEntity t = g.entity;
+                        if (!t.isValid() || t.isDead()) continue;
+                        world.spawnParticle(Particle.LARGE_SMOKE, t.getLocation().add(0, 1, 0), 25, 0.5, 0.8, 0.5, 0.03);
+                        world.playSound(t.getLocation(), Sound.ENTITY_WITHER_BREAK_BLOCK, 0.8f, 0.6f);
+                        if (GRAB_DAMAGE > 0) t.damage(GRAB_DAMAGE, player);
+                    }
                 }
+
+                // ----- Pull toward the center -----
+                if (tick >= RISE_TICKS && tick < pullEnd) {
+                    for (Grabbed g : grabbed) {
+                        LivingEntity t = g.entity;
+                        if (!t.isValid() || t.isDead()) continue;
+                        Vector to = center.toVector().subtract(t.getLocation().toVector());
+                        to.setY(0);
+                        double dist = to.length();
+                        if (dist > PULL_STOP) {
+                            to.normalize().multiply(Math.min(0.7, dist * 0.35));
+                            to.setY(0.08);
+                            t.setVelocity(to);
+                        } else {
+                            t.setVelocity(new Vector(0, Math.min(0, t.getVelocity().getY()), 0));
+                        }
+                    }
+                }
+
+                // ----- Lock them in place -----
+                if (tick == pullEnd) {
+                    for (Grabbed g : grabbed) {
+                        LivingEntity t = g.entity;
+                        if (!t.isValid() || t.isDead()) continue;
+                        g.hold = t.getLocation().clone();
+                        if (!(t instanceof Player)) t.setAI(false);
+                    }
+                }
+
+                // ----- Hold -----
+                if (tick >= pullEnd) {
+                    for (Grabbed g : grabbed) {
+                        LivingEntity t = g.entity;
+                        if (!t.isValid() || t.isDead() || g.hold == null) continue;
+                        t.setVelocity(new Vector(0, Math.min(0, t.getVelocity().getY()), 0));
+                        Location cur = t.getLocation();
+                        double dx = cur.getX() - g.hold.getX();
+                        double dz = cur.getZ() - g.hold.getZ();
+                        if (dx * dx + dz * dz > 1.0) {
+                            Location back = g.hold.clone();
+                            back.setYaw(cur.getYaw());
+                            back.setPitch(cur.getPitch());
+                            t.teleport(back);
+                        }
+                        if (tick % 10 == 0) {
+                            world.spawnParticle(Particle.SOUL, t.getLocation().add(0, 1, 0), 5, 0.4, 0.8, 0.4, 0.02);
+                        }
+                    }
+                }
+
                 tick++;
             }
         }.runTaskTimer(this, 0L, 1L);
     }
 
-    private void detonate(Player caster, Location ground) {
-        World world = ground.getWorld();
-        Location center = caster.getLocation().clone();
-
-        world.playSound(center, Sound.ENTITY_GENERIC_EXPLODE, 4f, 0.6f);
-        world.playSound(center, Sound.ENTITY_LIGHTNING_BOLT_THUNDER, 4f, 0.8f);
-        world.playSound(center, Sound.ENTITY_WITHER_BREAK_BLOCK, 1.5f, 0.6f);
-
-        world.spawnParticle(Particle.EXPLOSION_EMITTER, center, 3, 1, 1, 1, 0);
-        world.spawnParticle(Particle.END_ROD, center, 80, 1.5, 1.5, 1.5, 0.3);
-        world.spawnParticle(Particle.SOUL_FIRE_FLAME, center, 80, 1, 1, 1, 0.2);
-        world.spawnParticle(Particle.DUST, center, 120, 2, 2, 2, 0, PURPLE_DUST);
-
-        shockwave(ground);
-
-        for (Entity e : world.getNearbyEntities(center, RADIUS, RADIUS, RADIUS)) {
-            if (!(e instanceof LivingEntity target)) continue;
-            if (e.equals(caster) || e instanceof ArmorStand) continue;
-            double dist = e.getLocation().distance(center);
-            if (dist > RADIUS) continue;
-
-            double damage = Math.max(MIN_DAMAGE, MAX_DAMAGE * (1.0 - dist / RADIUS));
-            target.damage(damage, caster);
-            target.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 60, 1));
-            target.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 100, 0));
-
-            Vector push = e.getLocation().toVector().subtract(center.toVector());
-            push.setY(0);
-            if (push.lengthSquared() > 0) {
-                push.normalize().multiply(1.2);
-            }
-            push.setY(0.6);
-            target.setVelocity(push);
-        }
-
-        if (BREAK_BLOCKS) {
-            ThreadLocalRandom rnd = ThreadLocalRandom.current();
-            for (int i = 0; i < 6; i++) {
-                double a = rnd.nextDouble() * Math.PI * 2;
-                double d = rnd.nextDouble() * RADIUS;
-                world.createExplosion(center.clone().add(Math.cos(a) * d, 0, Math.sin(a) * d), 4f, false, true, caster);
-            }
-        }
+    private double handScale(int tick, int total) {
+        if (tick < RISE_TICKS) return (tick + 1) / (double) RISE_TICKS;
+        int retract = 8;
+        if (tick > total - retract) return Math.max(0, (total - tick) / (double) retract);
+        return 1.0;
     }
 
-    private void shockwave(Location ground) {
-        World world = ground.getWorld();
-        new BukkitRunnable() {
-            double r = 1.0;
+    /** Draws a giant hand: a palm ring on the ground and five claw-like fingers curling inward. */
+    private void drawHand(World world, Location base, double scale) {
+        if (scale <= 0) return;
+        double curl = Math.min(1.0, scale);
+        double height = 3.2 * scale;
 
-            @Override
-            public void run() {
-                if (r > RADIUS) {
-                    cancel();
-                    return;
+        for (int i = 0; i < 8; i++) {
+            double a = 2 * Math.PI * i / 8;
+            world.spawnParticle(Particle.DUST, base.clone().add(Math.cos(a), 0.1, Math.sin(a)),
+                    1, 0.1, 0.05, 0.1, 0, SHADOW_DUST);
+        }
+
+        for (int f = 0; f < 5; f++) {
+            double a = 2 * Math.PI * f / 5 + 0.3;
+            for (int k = 0; k <= 4; k++) {
+                double t = k / 4.0;
+                double r = 1.5 - 1.0 * curl * t * t;
+                Location p = base.clone().add(Math.cos(a) * r, t * height, Math.sin(a) * r);
+                world.spawnParticle(Particle.DUST, p, 1, 0.08, 0.08, 0.08, 0, SHADOW_DUST);
+                if (k == 4) {
+                    world.spawnParticle(Particle.SOUL_FIRE_FLAME, p, 1, 0.05, 0.05, 0.05, 0.01);
                 }
-                int points = (int) (r * 6);
-                for (int i = 0; i < points; i++) {
-                    double a = 2 * Math.PI * i / points;
-                    Location loc = ground.clone().add(Math.cos(a) * r, 0.2, Math.sin(a) * r);
-                    world.spawnParticle(Particle.SOUL_FIRE_FLAME, loc, 1, 0, 0.1, 0, 0.02);
-                    world.spawnParticle(Particle.DUST, loc, 1, 0, 0, 0, 0, PURPLE_DUST);
-                    if (i % 3 == 0) {
-                        world.spawnParticle(Particle.LARGE_SMOKE, loc, 1, 0, 0.1, 0, 0.01);
-                    }
-                }
-                r += 1.5;
             }
-        }.runTaskTimer(this, 0L, 1L);
+        }
+        world.spawnParticle(Particle.LARGE_SMOKE, base.clone().add(0, height * 0.5, 0), 1, 0.8, 0.8, 0.8, 0.01);
+    }
+
+    private void restore(Grabbed g) {
+        LivingEntity t = g.entity;
+        if (!t.isValid()) return;
+        t.removePotionEffect(PotionEffectType.SLOWNESS);
+        if (!(t instanceof Player)) t.setAI(g.hadAI);
     }
 
     // ---------- Ability 2: true invisibility + Strength 3 ----------
@@ -321,13 +395,11 @@ public class ShadowSovereignPlugin extends JavaPlugin implements CommandExecutor
         cooldown2.put(id, System.currentTimeMillis() + (ABILITY2_DURATION_SECONDS + ABILITY2_COOLDOWN_SECONDS) * 1000L);
         ability2Active.add(id);
 
-        // Smoke puff as you vanish
         Location loc = player.getLocation();
         player.getWorld().playSound(loc, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 0.5f);
         player.getWorld().spawnParticle(Particle.SMOKE, loc.clone().add(0, 1, 0), 60, 0.4, 0.8, 0.4, 0.03);
         player.getWorld().spawnParticle(Particle.LARGE_SMOKE, loc.clone().add(0, 1, 0), 20, 0.4, 0.8, 0.4, 0.02);
 
-        // True invisibility: hidden from every other player (armor and held item too)
         hideFromAll(player);
         player.addPotionEffect(new PotionEffect(PotionEffectType.INVISIBILITY, ticks, 0, false, false));
         player.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, ticks, 2, false, true)); // amplifier 2 = Strength III
