@@ -1,0 +1,25 @@
+name: ShadowSovereign
+version: 1.0.0
+main: com.shadowsovereign.ShadowSovereignPlugin
+api-version: '1.21'
+description: Adds the Shadow Sovereign netherite sword with two abilities.
+commands:
+  giveShadow:
+    description: Gives you the Shadow Sovereign sword.
+    usage: /giveShadow
+    permission: shadowsovereign.give
+  ability1:
+    description: Lightning storm and explosion around you (hold the sword).
+    usage: /ability1
+    permission: shadowsovereign.use
+  ability2:
+    description: Invisibility and Strength 3 for 20 seconds (hold the sword).
+    usage: /ability2
+    permission: shadowsovereign.use
+permissions:
+  shadowsovereign.give:
+    description: Allows /giveShadow
+    default: op
+  shadowsovereign.use:
+    description: Allows /ability1 and /ability2
+    default: true
